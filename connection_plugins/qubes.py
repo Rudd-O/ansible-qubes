@@ -84,17 +84,26 @@ def encode_exception(exc, stream):
         stream.write('{}'.format('{}'.format(getattr(exc, attr))).encode('ascii'))
 
 
+MAX_EXC_FIELD_LEN = 65536
+
+
 def decode_exception(stream):
     debug("decoding exception")
-    name_len = stream.readline(16)
-    name_len = int(name_len)
+    name_len = int(stream.readline(16))
+    if name_len < 0 or name_len > 1024:
+        raise errors.AnsibleError("exception name size from remote end is invalid: %r" % (name_len,))
     name = stream.read(name_len)
+    if isinstance(name, bytes):
+        name = name.decode("utf-8", "replace")
     keys = ["errno", "filename", "message", "strerror"]
     vals = dict((a, None) for a in keys)
     for k in keys:
-        v_len = stream.readline(16)
-        v_len = int(v_len)
+        v_len = int(stream.readline(16))
+        if v_len < 0 or v_len > MAX_EXC_FIELD_LEN:
+            raise errors.AnsibleError("exception field size from remote end is invalid: %r" % (v_len,))
         v = stream.read(v_len)
+        if isinstance(v, bytes):
+            v = v.decode("utf-8", "replace")
         if v == 'None':
             vals[k] = None
         else:
@@ -408,7 +417,7 @@ class Connection(ConnectionBase):
                     stderr_len = int(stderr_len)
                 except Exception:
                     raise errors.AnsibleError("stderr size from remote end is unexpected: %r" % stderr_len)
-                if stdout_len > 1024*1024*1024 or stdout_len < 0:
+                if stderr_len > 1024*1024*1024 or stderr_len < 0:
                     raise errors.AnsibleError("stderr size from remote end is invalid: %s" % stderr_len)
                 stderr = self._transport.stdout.read(stderr_len) if stderr_len != 0 else ''
                 if len(stderr) != stderr_len:
@@ -418,7 +427,7 @@ class Connection(ConnectionBase):
                 self._abort_transport()
                 raise
         elif yesno == "N\n" or yesno == b"N\n":
-            exc = decode_exception(self._transport.stdin)
+            exc = decode_exception(self._transport.stdout)
             raise exc
         else:
             self._abort_transport()
@@ -437,7 +446,7 @@ class Connection(ConnectionBase):
         if yesno == "Y\n" or yesno == b"Y\n":
             pass
         elif yesno == "N\n" or yesno == b"N\n":
-            exc = decode_exception(self._transport.stdin)
+            exc = decode_exception(self._transport.stdout)
             raise exc
         else:
             self._abort_transport()
@@ -460,7 +469,7 @@ class Connection(ConnectionBase):
                 if yesno == "Y\n" or yesno == b"Y\n":
                     pass
                 elif yesno == "N\n" or yesno == b"N\n":
-                    exc = decode_exception(self._transport.stdin)
+                    exc = decode_exception(self._transport.stdout)
                     raise exc
                 else:
                     self._abort_transport()
@@ -487,8 +496,8 @@ class Connection(ConnectionBase):
                     try:
                         chunk_len = int(chunk_len)
                     except Exception:
-                        if chunk_len == "N\n":
-                            exc = decode_exception(self._transport.stdin)
+                        if chunk_len in ("N\n", b"N\n"):
+                            exc = decode_exception(self._transport.stdout)
                             raise exc
                         else:
                             self._abort_transport()
