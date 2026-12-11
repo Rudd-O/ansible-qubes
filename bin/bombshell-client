@@ -20,6 +20,7 @@ from shlex import quote
 
 
 MAX_MUX_READ = 128 * 1024
+MAX_CONF_ERRMSG = 64 * 1024
 PACKLEN = 8
 PACKFORMAT = "!HbIx"
 
@@ -481,6 +482,9 @@ def main_remote():
             acc += chunk
             while len(acc) >= PACKLEN:
                 n, active, ln = struct.unpack(PACKFORMAT, acc[:PACKLEN])
+                if active and ln > MAX_MUX_READ:
+                    logging.error("frame length %d exceeds MAX_MUX_READ (%d)", ln, MAX_MUX_READ)
+                    return 125
                 need = PACKLEN + (0 if not active else ln)
                 if len(acc) < need:
                     break  # partial body: wait
@@ -603,6 +607,11 @@ def main_master():
                     code = struct.unpack("!H", bytes(conf[:2]))[0]
                     if len(conf) >= 6:
                         ln = struct.unpack("!I", bytes(conf[2:6]))[0]
+                        if ln > MAX_CONF_ERRMSG:
+                            logging.error("remote confirmation message too large: %d", ln)
+                            p.kill()
+                            p.wait()
+                            return 125
                         if len(conf) >= 6 + ln:
                             errmsg = bytes(conf[6 : 6 + ln])
                             if code != 0:
@@ -651,6 +660,13 @@ def main_master():
                 acc += got
             while len(acc) >= PACKLEN:
                 n, active, ln = struct.unpack(PACKFORMAT, acc[:PACKLEN])
+                if active and ln > MAX_MUX_READ:
+                    logging.error("remote frame length %d exceeds MAX_MUX_READ (%d)", ln, MAX_MUX_READ)
+                    p.stdin.close()
+                    p.stdout.close()
+                    p.kill()
+                    p.wait()
+                    return 125
                 need = PACKLEN + (0 if not active else ln)
                 if len(acc) < need:
                     break  # partial body: wait
