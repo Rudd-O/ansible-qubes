@@ -2,7 +2,7 @@ BINDIR=/usr/bin
 DESTDIR=
 PROGNAME=ansible-qubes
 
-.PHONY: test test-qubes
+.PHONY: test test-qubes dist rpm clean install all
 
 all: bin/*
 
