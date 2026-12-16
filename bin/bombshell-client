@@ -19,7 +19,7 @@ import traceback
 from shlex import quote
 
 
-MAX_MUX_READ = 32 * 1024
+MAX_MUX_READ = 16 * 1024
 MAX_CONF_ERRMSG = 64 * 1024
 PACKLEN = 8
 PACKFORMAT = "!HbIx"

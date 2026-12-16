@@ -1,6 +1,8 @@
 # Threadless rewrite of `bin/bombshell-client` — implementation specification
 
-Status: **implemented and verified (2026-10-23)**. The port described below is in
+Status: **implemented and verified (2026-10-23)**; amended 2026-12-16 (§14:
+`MAX_MUX_READ` 128 KiB → 16 KiB after the symmetric-bulk hang — the loop
+structure of §5.2/§6.3 is unchanged). The port described below is in
 `bin/bombshell-client` (threadless) and the test suites under `tests/` are
 green — local 16/16 (`probe.py`, including the `tsig` status-convention pin,
 the `p10` channel-loss regression case, and the 2026-10-26 `psn` command-line
@@ -50,7 +52,7 @@ loop with no threads**. Process termination is a *waitable* event (SIGCHLD self-
 
 | Invariant | Detail |
 |---|---|
-| Wire format | `MAX_MUX_READ = 128*1024` (line 29), `PACKLEN = 8` (30), `PACKFORMAT = "!HbIx"` (31) — values byte-identical; no new frame `active` values. |
+| Wire format | `MAX_MUX_READ = 128*1024` (line 29), `PACKLEN = 8` (30), `PACKFORMAT = "!HbIx"` (31) — values byte-identical; no new frame `active` values. (2026-12-16: the *format* stayed byte-identical, but the `MAX_MUX_READ` value was amended 128K → 32K (emergency, 0.0.24) → **16K** — both ends always share it (the master embeds its own source), so sessions stay internally consistent; the value is now capacity-bound: **§14**.) |
 | Bootstrap | helper-text one-liner streamed into `qubes.VMShell` (lines 347–362); `base64(json(command))` payload (2026-10-27: `pickle` → `json` — the payload is exactly a str list; JSON is its lossless carrier and `json.loads` has no way to execute anything, whereas `pickle.loads` did; the remote verifies the strict list-of-str shape before `Popen`, so mixed-version payloads now fail cleanly with 125); unframed confirmation `!H` ret + `!I` len + msg (lines 110–122 / 125–140) — shape byte-identical. |
 | Stream numbering | master→remote #0 = user keyboard, #1 = relayed signals; remote→master #0 = child stdout, #1 = child stderr (normative table, §2.2). The producer/consumer list **order** fixes the numbers — keep two-element lists in the same order everywhere. |
 | CLI & dispatch | `bombshell-client [-d] <vm> <cmd...>`; the `__file__`/`-s` dispatch guard (line 489); remote argv layout (`-u -c` text, optional `-d`, b64 command). |
@@ -950,7 +952,9 @@ in that setting. When the pty work returns to session cleanup, revisit in one pa
  1   #!/usr/bin/python3 -u
     imports (py3-only): base64, errno, fcntl, json, os, select, signal, struct,
                         subprocess, sys, syslog, time, traceback, shlex.quote
- N   MAX_MUX_READ / PACKLEN / PACKFORMAT   (29–31, unchanged values)
+ N   MAX_MUX_READ / PACKLEN / PACKFORMAT   (29–31; the MAX_MUX_READ *value* was
+                                            later amended 128K→16K — §14; the
+                                            format itself is unchanged)
     set_proc_name / unset_cloexec / openfdforappend / openfdforread      (kept)
     _CMDLINE_ANCHOR / _arg_range / set_cmdline                           (2026-10-26, §9.k)
     debug_enabled / _startt / LoggingEmu (single thread, §8)
@@ -1045,7 +1049,7 @@ nothing leaked.
 | T8 **the incident** | `bombshell-client <vm> bash`, then in the shell: `tail -F /var/log/messages &` then `exit` | (a) the master prompt returns in **< 2 s** with status 0; (b) the next session is clean; (c) `ps` in `<vm>`: `tail` still present (orphaned — no killpg, §9.2) and *no* zombie `bombshell-client.remote` on the remote (its process has exited); (d) remote syslog shows only clean "child exited, status 0", no traceback, no "exiting program"; **and, with a second session kept alive mid-flight (added 2026-10-26, T8e): (e) `ps` on `<vm>` shows the remote as `bombshell-client (remote) <command>` — the clean session line, never the multi-KB `python -c` form (§9.k)** |
 | T9 **status fidelity** | `bombshell-client <vm> 'exit 42'`, `'kill -9 $$'`, and a command with `bash -c 'true'` | master rc = 42, 137, 0 respectively → proves the remote→proxy→master status flow (§3.4). If this fails, document qrexec proxy status propagation first, before treating it as a bug in the port |
 | T10 **proxy kill mid-session** | `bombshell-client <vm> 'sleep 300'`; then from a second terminal `kill -9 $(pidof qrexec-client-vm)` | master returns 137 in < 2 s; `sleep` stays in `<vm>` (orphan — no killpg, §9.2); remote syslog: "channel closed, child still alive" |
-| T11 **streams big** | `bombshell-client <vm> 'head -c 10485760 /dev/zero \| tr "\0" a'` | 10 MiB received exactly; stdout/stderr identity; no hangs (the 128 KiB `MAX_MUX_READ` chunking makes this cross many frame boundaries) |
+| T11 **streams big** | `bombshell-client <vm> 'head -c 10485760 /dev/zero \| tr "\0" a'` | 10 MiB received exactly; stdout/stderr identity; no hangs (the 128 KiB `MAX_MUX_READ` chunking at the time makes this cross many frame boundaries). One-way only — it cannot exercise the bidirectional saturation class of §14; see §14.6 for the missing case |
 | T12 **Ctrl-D** | `bombshell-client <vm> bash`, then Ctrl-D at the prompt | remote bash sees EOF, the session ends, master returns bash's status (usually 0), < 2 s |
 | T13 **Ctrl-C** | `bombshell-client <vm> bash`; in-session: `sleep 300 &`, then Ctrl-C | The kernel routes the TTY's SIGINT to the *master*, not to the remote child, so only P14→P11 can deliver it. Pass: remote bash dies with ~130, master rc ≈ 130, and `ps` in the VM shows the background `sleep` still present (orphan — no killpg, §9.2) |
 | T14 **stream separation** | `bombshell-client <vm> 'bash -c "echo A; echo B >&2; echo C"'` | A, C on the master's stdout; B on the master's stderr — not jumbled |
@@ -1136,6 +1140,111 @@ group signal — §9.2) — **do not add a time-out select in the loop**.
 - No wire-format diff: on T14, capture the master's channel bytes (e.g. `strace`
   `-e write` on the proxy's stdin pipe) and verify the frame sequence matches §2 —
   the old and new ends are, byte for byte, mutually compatible framing.
+
+---
+
+## 14. Amendment (2026-12-16): `MAX_MUX_READ` vs chain buffer capacity — the symmetric-bulk hang
+
+The loop structure of §5.2/§6.3 is unchanged by this amendment; only the
+`MAX_MUX_READ` value moves: `128*1024` → `32*1024` (emergency, 0.0.24,
+d7c787a) → **`16*1024`** (this amendment). The wire *format* (§2) is untouched.
+
+### 14.1 Incident
+
+2026-12-16, real Qubes host: a multi-MB APK transfer between VMs with `tee`
+on the remote side (`tee /tmp/apk.apk` — consumes stdin **and echoes every
+byte back to stdout**: symmetric bulk load, megabytes in each direction).
+At `MAX_MUX_READ = 128 KiB` the session **hung silently** — no error, no
+exit, no timeout. Five attempts (23:12–23:15 UTC); all five remote+child
+pairs were found **still frozen hours later** (`wchan=anon_pipe_write`,
+blocked in `write(2)`), their masters long dead: the freeze is *inside the
+syscall*, so channel EOF and peer death can never reach `select` again.
+
+### 14.2 Mechanism — hold-and-wait deadlock between single-threaded relays
+
+Three facts combine:
+
+1. **Single-threaded loops, blocking whole-frame writes.** Each end is one
+   `select` loop (D5); every outbound write is a blocking, per-frame syscall
+   (`send_frame`/`writev_all`, §4.3–§4.4; `write_all_file`, §4.2). While a
+   write blocks, *no* fd is serviced — no channel reads, no child-stdout
+   drain, no death pipe.
+2. **A blocking pipe write never returns short.** Verified on the kernel:
+   a 1 MiB `write()` into a 64 KiB pipe stays *inside the syscall* until the
+   peer has drained the full count. One oversized frame write therefore
+   freezes the writer until the peer drains the **entire frame**.
+3. **Every buffer on the chain is ≤ 64 KiB.** Linux pipe capacity 65,536 B
+   (measured); qrexec vchan ring default 64 KiB (`qrexec-client-vm
+   --buffer-size` help; bombshell spawns without `--buffer-size`, §6.1); the
+   qrexec relays are themselves single-threaded `ppoll` loops with bounded
+   buffers (`libqrexec/process_io.c`). The frame on the wire is
+   `MAX_MUX_READ + 8` bytes.
+
+A frame write completes in one shot only when the target buffer has ≥ frame
+bytes of free space; otherwise it blocks mid-frame — and when frame > buffer
+capacity that is **guaranteed for every frame write**. Under symmetric load
+the `tee` echo saturates all four legs (channel forward/reverse, child
+stdin/stdout) and any adjacent pair of frozen relays closes a cycle: each
+waits for the other to drain a pipe the other can no longer service. The
+frozen host showed the innermost leg — remote blocked writing `tee`'s stdin,
+`tee` blocked writing its stdout — inode-verified across all five sessions;
+the local repro caught the master⇄remote leg in the identical state (both
+inside `writev`, pipe inodes matched across processes).
+
+Why silent: the receivers' `ln > MAX_MUX_READ` guards (§5.2 step 4, §6.3)
+can never fire — both ends share the constant by construction (the master
+embeds its own source), so frames never exceed it — and there is no timeout
+anywhere (D2). "It simply hung" is the expected symptom.
+
+(Precedent: the qrun-era connection plugin already capped `BUFSIZE` at
+64 KiB — "any bigger and it causes issues"
+(`connection_plugins/qubes.py`) — the same boundary, observed years earlier.)
+
+### 14.3 The norm, and why the value matters
+
+> **`MAX_MUX_READ + 8` must stay strictly below the smallest buffer on the
+> chain (64 KiB: pipe capacity; qrexec vchan ring default).**
+
+A write blocks only when the target pipe is more than
+`(capacity − frame) / capacity` full — that occupancy threshold sets the
+deadlock probability under bulk load:
+
+| `MAX_MUX_READ` | frame (B) | pipe must be >… full to block | measured, symmetric bulk stress (3 MiB echo, fake proxy) |
+|---|---|---|---|
+| 128 KiB (old) | 131,080 | 0% — *every* write blocks | **hung 2/2**, deterministic, within the first ~256 KiB |
+| 64 KiB | 65,544 | 0% — every write blocks (65,544 > 65,536) | **hung 2/2**, deterministic |
+| 32 KiB (0.0.24) | 32,776 | 50% | **hung 8/12** (race) |
+| **16 KiB (this amendment)** | **16,392** | **75%** | **hung 0/30**, every run ~1.5 s |
+
+One-way and forward-heavy transfers (`cat > file`, scp/qscp shapes) cannot
+close the cycle at *any* size — there is no reverse leg to saturate — which
+is why T11 (10 MiB one-way) passed at 128 KiB on real Qubes and why the §11
+matrix never caught this class.
+
+### 14.4 Residual risk — explicitly parked
+
+16 KiB is a **threshold fix, not a class elimination**: the topology
+(single-threaded loop + blocking whole-frame writes + bounded buffers) is
+unchanged. Under load harsher than the stress harness — or a consumer that
+stalls permanently downstream of either end — a both-ends-frozen overlap
+cannot be *proven* impossible; it simply did not occur in 30 worst-case
+runs. The structural fix (nonblocking outbound writes with per-fd output
+queues serviced on `POLLOUT`, staying threadless; or writer threads for the
+channel legs, the pre-rewrite shape) is **parked**: this program is legacy
+and a replacement is in progress, so the constant is the intended scope.
+Consequences: do not raise `MAX_MUX_READ` without re-running the bidirectional
+bulk stress of §14.3; if a raise is ever needed, the structural fix stops
+being optional.
+
+### 14.5 Test gap and the regression case
+
+§11 has no bidirectional bulk case. The case that would have caught 128K/64K
+deterministically and guards 16K: ≥3 MiB **symmetric echo** (child copies
+stdin→stdout) driven through the master over the fake proxy, with a hang
+timeout (~10 s) — assert completion within it. The repro driver used for
+this amendment (3 MiB driver → master → echo child; `/proc` wchan/syscall/
+pipe-inode dump on hang) is the template; candidate for adoption into
+`tests/master_probe.py`.
 
 ---
 
